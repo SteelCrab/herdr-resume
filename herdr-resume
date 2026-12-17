@@ -1,0 +1,478 @@
+#!/usr/bin/python3 -I
+"""herdr-resume: let Herdr resume coding agents after a reboot.
+
+Herdr Core brings back a lost terminal with the command its program last
+reported through OSC 7577 (Program Resume Protocol). codex reports one
+itself. This script reports one for agents that don't:
+
+  herdr-resume hook              Claude Code hook: SessionStart,
+                                 UserPromptSubmit, SessionEnd
+  herdr-resume wrap AGENT ARGS   report, then become AGENT (opencode, agy)
+
+Herdr drops a record when its program exits normally and keeps it when the
+host shuts down. Nothing here may block an agent: every failure falls back
+to running the agent as if this script did not exist.
+
+Set HERDR_RESUME_DEBUG=1 to log hook events to $TMPDIR/herdr-resume/debug.log.
+Python 3.9, standard library only.
+"""
+import base64
+import ctypes
+import ctypes.util
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+
+TOKEN_ENV = "OSC7577_TOKEN"
+MAX_SEQUENCE = 2048
+STATE_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "herdr-resume")
+SELF = os.path.realpath(__file__)
+
+
+# --- OSC 7577 ---------------------------------------------------------------
+
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+def sequence(body, token):
+    mac = hashlib.sha256((body + ":" + token).encode()).hexdigest()
+    return "\x1b]7577;" + body + ":mac=" + mac + "\x1b\\"
+
+
+def write_tty(tty, data):
+    try:
+        fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY)
+    except OSError:
+        return
+    try:
+        os.write(fd, data.encode())
+    finally:
+        os.close(fd)
+
+
+def report(tty, pid, argv, cwd, token):
+    """Report argv as pid's resume command. False if it is too long to send."""
+    body = "pid=%d:time=%d:argv=%s:cwd=%s" % (
+        pid,
+        int(time.time()),
+        ",".join(b64(arg) for arg in argv),
+        b64(cwd),
+    )
+    data = sequence(body, token)
+    if len(data.encode()) > MAX_SEQUENCE:
+        return False
+    write_tty(tty, data)
+    return True
+
+
+def clear(tty, pid, token):
+    write_tty(tty, sequence("pid=%d:time=%d:clear=1" % (pid, int(time.time())), token))
+
+
+# --- processes --------------------------------------------------------------
+
+def ps(field, pid):
+    result = subprocess.run(
+        ["ps", "-o", field + "=", "-p", str(pid)], capture_output=True, text=True
+    )
+    return result.stdout.strip()
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def proc_argv(pid):
+    """Exact argv of pid: /proc on Linux, KERN_PROCARGS2 on macOS."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            raw = f.read()
+        return [a.decode("utf-8", "replace") for a in raw.split(b"\0")[:-1]]
+    except OSError:
+        pass
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    argmax = ctypes.c_int()
+    size = ctypes.c_size_t(ctypes.sizeof(argmax))
+    mib = (ctypes.c_int * 2)(1, 8)  # CTL_KERN, KERN_ARGMAX
+    if libc.sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) != 0:
+        return None
+    buf = ctypes.create_string_buffer(argmax.value)
+    size = ctypes.c_size_t(argmax.value)
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        return None
+    data = buf.raw[: size.value]
+    argc = int.from_bytes(data[:4], sys.byteorder)
+    rest = data[4:]
+    rest = rest[rest.index(b"\0"):].lstrip(b"\0")  # skip the exec path
+    return [a.decode("utf-8", "replace") for a in rest.split(b"\0")[:argc]]
+
+
+# --- Claude Code hook -------------------------------------------------------
+
+# Flags kept on resume. Anything else (prompts, session choice, print mode,
+# worktree creation, cloud/remote modes) is left out on purpose.
+CLAUDE_KEEP_BOOL = {
+    "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+    "--strict-mcp-config", "--verbose", "--chrome", "--no-chrome", "--ide",
+    "--brief", "--disable-slash-commands", "--safe-mode", "--restricted",
+}
+CLAUDE_KEEP_VALUE = {
+    "--model", "--permission-mode", "--effort", "--agent", "--agents",
+    "--settings", "--setting-sources", "--fallback-model", "--plugin-dir",
+    "--autocompact",
+}
+CLAUDE_KEEP_LIST = {
+    "--add-dir", "--mcp-config", "--allowedTools", "--allowed-tools",
+    "--disallowedTools", "--disallowed-tools", "--tools", "--betas",
+}
+CLEAR_REASONS = ("prompt_input_exit", "logout")
+
+
+def claude_flags(argv):
+    kept = []
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        name, eq, _ = arg.partition("=")
+        if name in CLAUDE_KEEP_BOOL and not eq:
+            kept.append(arg)
+        elif name in CLAUDE_KEEP_VALUE:
+            kept.append(arg)
+            if not eq and i < len(argv):
+                kept.append(argv[i])
+                i += 1
+        elif name in CLAUDE_KEEP_LIST:
+            kept.append(arg)
+            while not eq and i < len(argv) and not argv[i].startswith("-"):
+                kept.append(argv[i])
+                i += 1
+    return kept
+
+
+def find_claude():
+    """(pid, tty) of the claude process running this hook, or None.
+
+    Claude starts hooks without a controlling terminal, so /dev/tty fails
+    there: the hook writes to claude's own terminal device instead.
+    """
+    pid = os.getppid()
+    for _ in range(10):
+        if pid <= 1:
+            return None
+        comm = ps("comm", pid)
+        if not comm:
+            return None
+        if os.path.basename(comm) == "claude":
+            tty = ps("tty", pid)
+            if not tty or tty.startswith("?"):
+                return None
+            return pid, "/dev/" + tty
+        parent = ps("ppid", pid)
+        if not parent.isdigit():
+            return None
+        pid = int(parent)
+    return None
+
+
+def marker_path(session_id, token):
+    tag = hashlib.sha256(token.encode()).hexdigest()[:12]
+    return os.path.join(STATE_DIR, "%s-%s" % (session_id, tag))
+
+
+def set_marker(path, on):
+    if on:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        open(path, "w").close()
+        return
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def debug_log(event):
+    if not os.environ.get("HERDR_RESUME_DEBUG"):
+        return
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "debug.log"), "a") as log:
+        log.write("%d %s\n" % (time.time(), json.dumps(event, ensure_ascii=False)))
+
+
+def hook():
+    token = os.environ.get(TOKEN_ENV, "")
+    if not token:
+        return
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        return
+    debug_log(event)
+    name = event.get("hook_event_name", "")
+    session_id = event.get("session_id", "")
+    if not session_id:
+        return
+
+    marker = marker_path(session_id, token)
+    if name == "UserPromptSubmit" and os.path.exists(marker):
+        return
+
+    found = find_claude()
+    if found is None:
+        return
+    pid, tty = found
+    argv = proc_argv(pid) or ps("args", pid).split()
+    if "-p" in argv or "--print" in argv:
+        return
+
+    if name == "SessionEnd":
+        if event.get("reason") in CLEAR_REASONS:
+            clear(tty, pid, token)
+            set_marker(marker, False)
+        return
+
+    cwd = os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or os.getcwd()
+    claude = shutil.which("claude") or "claude"
+    flags = claude_flags(argv)
+    transcript = event.get("transcript_path") or ""
+    resumable = name == "UserPromptSubmit" or os.path.exists(transcript)
+    tail = ["--resume", session_id] if resumable else []
+    if not report(tty, pid, [claude] + flags + tail, cwd, token):
+        report(tty, pid, [claude] + tail, cwd, token)
+    set_marker(marker, resumable)
+
+
+# --- wrapper for agents without their own report ----------------------------
+
+AGENTS = {
+    "opencode": {
+        "keep_bool": {"--standalone", "--auto"},
+        "keep_value": {"--server"},
+        "continue": {"-c", "--continue"},
+        "session": {"-s", "--session"},
+        "drop_bool": {"--print-logs"},
+        "drop_value": {"-p", "--prompt", "--log-level"},
+        "direct": {"-h", "--help", "-v", "--version", "--wizard", "--completions"},
+        "directory_arg": True,
+    },
+    "agy": {
+        "keep_bool": {
+            "--dangerously-skip-permissions", "--sandbox", "--remote-agent",
+            "--remote-control",
+        },
+        "keep_value": {
+            "--add-dir", "--agent", "--effort", "--mode", "--model", "--project",
+            "--settings",
+        },
+        "continue": {"-c", "--continue"},
+        "session": {"-r", "--conversation", "--resume"},
+        "drop_bool": {"--new-project"},
+        "drop_value": {"-i", "--prompt-interactive", "--log-file"},
+        "direct": {
+            "-h", "--help", "-p", "--print", "--prompt", "--hub", "--hub-port",
+            "--input-format", "--output-format", "--json-schema",
+            "--print-timeout", "--disable-slash-commands",
+        },
+        "directory_arg": False,
+    },
+}
+
+
+def parse_args(spec, args):
+    """Split args into what a resume keeps. None: run the agent untouched."""
+    flags, positionals = [], []
+    session, cont = None, False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        name, eq, value = arg.partition("=")
+        takes_value = name in spec["keep_value"] or name in spec["session"] or name in spec["drop_value"]
+        if takes_value and not eq:
+            if i >= len(args):
+                return None
+            value = args[i]
+            i += 1
+        if name in spec["direct"]:
+            return None
+        if name in spec["keep_bool"] and not eq:
+            flags.append(arg)
+        elif name in spec["keep_value"]:
+            flags.extend([name, value])
+        elif name in spec["continue"] and not eq:
+            cont = True
+        elif name in spec["session"]:
+            session = value
+        elif name in spec["drop_bool"] or name in spec["drop_value"]:
+            pass
+        elif arg.startswith("-"):
+            flags.append(arg)
+        else:
+            positionals.append(arg)
+    if positionals:
+        if not spec["directory_arg"] or len(positionals) > 1:
+            return None
+        if not os.path.isdir(positionals[0]):
+            return None  # a subcommand such as `opencode run`
+        positionals = [os.path.realpath(positionals[0])]
+    return flags, positionals, session, cont
+
+
+def stdio_tty():
+    if not (os.isatty(0) and os.isatty(1)):
+        return None
+    return os.ttyname(1)
+
+
+def opencode_sessions(directory, since_ms):
+    """Root opencode sessions of directory updated since since_ms, newest first."""
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    path = os.path.join(base, "opencode", "opencode.db")
+    if not os.path.exists(path):
+        return []
+    con = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(path), uri=True, timeout=1)
+    try:
+        rows = con.execute(
+            "SELECT id, directory FROM session_v2"
+            " WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated >= ?"
+            " ORDER BY time_updated DESC LIMIT 50",
+            (since_ms,),
+        ).fetchall()
+    finally:
+        con.close()
+    return [sid for sid, d in rows if os.path.realpath(d) == directory]
+
+
+def claim_owner(session_id):
+    try:
+        with open(os.path.join(STATE_DIR, "opencode-" + session_id)) as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def claim(session_id, pid):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "opencode-" + session_id), "w") as f:
+        f.write(str(pid))
+
+
+def watch_opencode(tty, pid, base, positionals, cwd, directory, token, session, since_ms):
+    """Follow the session this opencode works on; report it when it changes."""
+    if session:
+        claim(session, pid)
+    while alive(pid):
+        time.sleep(2)
+        try:
+            candidates = opencode_sessions(directory, since_ms)
+        except sqlite3.Error:
+            continue
+        for sid in candidates:
+            owner = claim_owner(sid)
+            if owner and owner != pid and alive(owner):
+                continue
+            if sid != session:
+                session = sid
+                claim(sid, pid)
+                report(tty, pid, base + ["-s", sid] + positionals, cwd, token)
+            break
+
+
+def detach(fn, *args):
+    """Run fn in a daemon that outlives the exec and holds no terminal."""
+    child = os.fork()
+    if child:
+        os.waitpid(child, 0)
+        return
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        fn(*args)
+    except Exception:
+        pass
+    os._exit(0)
+
+
+def prepare(name, args, real):
+    """Report how to resume, start a watcher if needed. Returns the env to use."""
+    token = os.environ.get(TOKEN_ENV, "")
+    spec = AGENTS.get(name)
+    tty = stdio_tty()
+    if not token or spec is None or tty is None:
+        return None
+    parsed = parse_args(spec, args)
+    if parsed is None:
+        return None
+    flags, positionals, session, cont = parsed
+    pid = os.getpid()
+    cwd = os.getcwd()
+    base = [SELF, "wrap", name] + flags
+
+    if name == "agy":
+        tail = ["-r", session] if session else ["-c"]
+        report(tty, pid, base + tail, cwd, token)
+    elif name == "opencode":
+        directory = positionals[0] if positionals else os.path.realpath(cwd)
+        since_ms = int(time.time() * 1000) - 1000
+        if session is None and cont:
+            latest = opencode_sessions(directory, 0)
+            session = latest[0] if latest else None
+        tail = ["-s", session] if session else []
+        report(tty, pid, base + tail + positionals, cwd, token)
+        detach(watch_opencode, tty, pid, base, positionals, cwd, directory, token, session, since_ms)
+
+    env = dict(os.environ)
+    del env[TOKEN_ENV]
+    return env
+
+
+def wrap(args):
+    if not args:
+        sys.stderr.write("usage: herdr-resume wrap AGENT [ARGS...]\n")
+        sys.exit(2)
+    name, rest = args[0], args[1:]
+    real = shutil.which(name)
+    if real is None:
+        sys.stderr.write("herdr-resume: %s: command not found\n" % name)
+        sys.exit(127)
+    try:
+        env = prepare(name, rest, real)
+    except Exception:
+        env = None
+    if env is None:
+        os.execv(real, [name] + rest)
+    os.execve(real, [name] + rest, env)
+
+
+def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "wrap":
+        wrap(sys.argv[2:])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "hook":
+        try:
+            hook()
+        except Exception:
+            pass
+        sys.exit(0)
+    sys.stderr.write(__doc__)
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
